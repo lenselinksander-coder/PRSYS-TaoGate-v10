@@ -2,6 +2,7 @@ import type { Express } from "express";
 import { z } from "zod";
 import { storage } from "../storage";
 import { gateProfiles } from "@shared/schema";
+import { executeWithGate } from "../gateSystem";
 
 const createOrgSchema = z.object({
   name: z.string().min(1),
@@ -24,23 +25,52 @@ export function registerOrganizationRoutes(app: Express): void {
 
   app.post("/api/organizations", async (req, res) => {
     const parsed = createOrgSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+    if (!parsed.success) {
+      const flat = parsed.error.flatten();
+      const fieldMsg = Object.entries(flat.fieldErrors)
+        .map(([veld, msgs]) => `${veld}: ${(msgs ?? []).join(", ")}`)
+        .join("; ");
+      const errMsg = fieldMsg || flat.formErrors.join("; ") || "Ongeldige invoer";
+      console.warn("[POST /api/organizations] Validatiefout:", errMsg, JSON.stringify(flat));
+      return res.status(400).json({ error: errMsg });
+    }
     const existing = await storage.getOrganizationBySlug(parsed.data.slug);
     if (existing) return res.status(409).json({ error: "Organisatie met deze slug bestaat al" });
-    return res.status(201).json(await storage.createOrganization(parsed.data));
+    const { gateOutcome, result } = await executeWithGate(
+      `Organisatie aanmaken: ${parsed.data.name}`,
+      () => storage.createOrganization(parsed.data),
+      { orgId: null, connectorId: null, endpoint: "POST /api/organizations" },
+    );
+    if (!gateOutcome.allowed) {
+      return res.status(gateOutcome.httpStatus).json({
+        ...gateOutcome.body,
+        error: gateOutcome.reason ?? gateOutcome.decision,
+      });
+    }
+    return res.status(201).json(result);
   });
 
   app.put("/api/organizations/:id", async (req, res) => {
     const parsed = createOrgSchema.partial().safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    const org = await storage.updateOrganization(req.params.id, parsed.data);
-    if (!org) return res.status(404).json({ error: "Organization not found" });
-    return res.json(org);
+    const { gateOutcome, result } = await executeWithGate(
+      `Organisatie bijwerken: ${req.params.id}`,
+      () => storage.updateOrganization(req.params.id, parsed.data),
+      { orgId: req.params.id, connectorId: null, endpoint: "PUT /api/organizations/:id" },
+    );
+    if (!gateOutcome.allowed) return res.status(gateOutcome.httpStatus).json(gateOutcome.body);
+    if (!result) return res.status(404).json({ error: "Organization not found" });
+    return res.json(result);
   });
 
   app.delete("/api/organizations/:id", async (req, res) => {
-    const deleted = await storage.deleteOrganization(req.params.id);
-    if (!deleted) return res.status(404).json({ error: "Organization not found" });
+    const { gateOutcome, result } = await executeWithGate(
+      `Organisatie verwijderen: ${req.params.id}`,
+      () => storage.deleteOrganization(req.params.id),
+      { orgId: req.params.id, connectorId: null, endpoint: "DELETE /api/organizations/:id" },
+    );
+    if (!gateOutcome.allowed) return res.status(gateOutcome.httpStatus).json(gateOutcome.body);
+    if (!result) return res.status(404).json({ error: "Organization not found" });
     return res.json({ success: true });
   });
 

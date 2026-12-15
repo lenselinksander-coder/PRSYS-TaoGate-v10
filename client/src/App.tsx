@@ -12,6 +12,12 @@ import IngestPage from "./pages/IngestPage";
 import ScopesPage from "./pages/ScopesPage";
 import TriagePage from "./TriagePage";
 import CastraPage from "./pages/CastraPage";
+import VectorPage from "./pages/VectorPage";
+import AlgoritmeregisterPage from "./pages/AlgoritmeregisterPage";
+import GlazenBastionPage from "./pages/GlazenBastionPage";
+import DeckBuilderPage from "./pages/DeckBuilderPage";
+import LiveGateViewPage from "./pages/LiveGateViewPage";
+import SystemCheckPage from "./pages/SystemCheckPage";
 
 function AdminRoutes() {
   return (
@@ -26,7 +32,12 @@ function AdminRoutes() {
         <Route path="import" element={<ImportPage />} />
         <Route path="gateway-logs" element={<GatewayLogsPage />} />
         <Route path="olympia" element={<OlympiaPage />} />
+        <Route path="vector" element={<VectorPage />} />
+        <Route path="algoritmeregister" element={<AlgoritmeregisterPage />} />
         <Route path="ingest" element={<IngestPage />} />
+        <Route path="deck-builder" element={<DeckBuilderPage />} />
+        <Route path="live-gate" element={<LiveGateViewPage />} />
+        <Route path="system-check" element={<SystemCheckPage />} />
       </Routes>
     </AdminLayout>
   );
@@ -36,6 +47,7 @@ export default function App() {
   return (
     <Routes>
       <Route path="/" element={<CVIPage />} />
+      <Route path="/glazen-bastion" element={<GlazenBastionPage />} />
       <Route path="/admin/*" element={<AdminRoutes />} />
     </Routes>
   );

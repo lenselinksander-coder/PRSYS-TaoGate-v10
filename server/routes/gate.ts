@@ -2,9 +2,11 @@ import type { Express } from "express";
 import { z } from "zod";
 import { storage } from "../storage";
 import { gateProfiles } from "@shared/schema";
+import { formatEuBlockAsGateResponse, runEuLegalGate } from "../core";
 import { getTapeDeck } from "../core/init";
 import { executeTaoGate } from "../core/trst";
 import { classifyIntent, runPipeline } from "../pipeline";
+import { appendWormEntry } from "../audit/wormChain";
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -16,6 +18,11 @@ export function registerGateRoutes(app: Express): void {
       const { text, scopeId, tapeId } = req.body as { text?: string; scopeId?: string; tapeId?: string };
       if (!text) return res.status(400).json({ error: "text required" });
       if (!scopeId && !tapeId) return res.status(400).json({ error: "scopeId or tapeId required" });
+
+      const euResult = runEuLegalGate(text);
+      if (euResult.triggered) {
+        return res.json(formatEuBlockAsGateResponse(euResult, text));
+      }
 
       const tapeDeck = getTapeDeck();
       if (!tapeDeck || tapeDeck.tapes.size === 0) {
@@ -47,7 +54,27 @@ export function registerGateRoutes(app: Express): void {
         trst: { decision_context: decision.dc, canon: decision.canon, physics: decision.physics, axioms_satisfied: decision.axioms_satisfied, axioms_violated: [] },
       });
     } catch (err: unknown) {
-      return res.status(500).json({ error: "internal_error", message: errMsg(err) });
+      console.error("[taogate] executeTaoGate() exception:", err);
+      appendWormEntry({
+        orgId: null,
+        connectorId: null,
+        inputText: typeof req.body?.text === "string" ? req.body.text : "",
+        decision: "BLOCK",
+        category: "SYSTEM_ERROR",
+        layer: "SYSTEM",
+        pressure: null,
+        processingMs: 0,
+      });
+      return res.json({
+        status: "BLOCK",
+        category: "SYSTEM_ERROR",
+        escalation: "SYSTEM_ADMIN",
+        layer: "SYSTEM",
+        reason: "Gate uitvoering mislukt — geblokkeerd als fail-safe (Cerberus).",
+        processingMs: 0,
+        lexiconSource: "internal",
+        lexiconDeterministic: "false",
+      });
     }
   });
 
@@ -76,6 +103,10 @@ export function registerGateRoutes(app: Express): void {
     const parsed = traceSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
     try {
+      const euResult = runEuLegalGate(parsed.data.input);
+      if (euResult.triggered) {
+        return res.json(formatEuBlockAsGateResponse(euResult, parsed.data.input));
+      }
       return res.json(await runPipeline(parsed.data));
     } catch (err: unknown) {
       return res.status(500).json({

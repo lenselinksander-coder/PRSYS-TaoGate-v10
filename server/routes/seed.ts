@@ -1,6 +1,7 @@
 import type { Express } from "express";
 import { storage } from "../storage";
 import type { InsertScope } from "@shared/schema";
+import { executeWithGate } from "../gateSystem";
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -15,6 +16,7 @@ export function registerSeedRoutes(app: Express): void {
       const orgDefs = [
         { name: "Erasmus MC", slug: "erasmus-mc", description: "Academisch Ziekenhuis", sector: "healthcare", gateProfile: "CLINICAL" },
         { name: "Kraaijenvanger", slug: "kraaijenvanger", description: "Architectenbureau", sector: "other", gateProfile: "CUSTOM" },
+        { name: "SVB", slug: "svb", description: "Sociale Verzekeringsbank — Publieke financiële instelling", sector: "finance", gateProfile: "FINANCIAL" },
       ];
 
       const createdOrgs: Record<string, string> = {};
@@ -64,6 +66,31 @@ export function registerSeedRoutes(app: Express): void {
           ],
         },
         {
+          name: "Finance", description: "SVB — Financiële AI governance scope voor publieke financiële dienstverlening", orgName: "SVB", isDefault: "true",
+          categories: [
+            { name: "FRAUDE_DETECTIE", color: "", label: "Fraude Detectie", status: "ESCALATE_HUMAN", keywords: ["fraude","witwassen","money laundering","verdachte transactie","suspicious transaction","fraude detectie","anti-witwas","wwft","aml","unusual transaction","ongebruikelijke transactie","fraudepatroon","identity fraud","identiteitsfraude"], escalation: "Compliance Officer / FIU" },
+            { name: "KREDIET_SCORING", color: "", label: "Kredietbeoordeling (Hoog Risico)", status: "ESCALATE_HUMAN", keywords: ["kredietbeoordeling","credit scoring","credit check","kredietscore","leencapaciteit","kredietwaardigheid","risicoprofiel klant","automatische afwijzing","loan decision","hypotheek beoordeling","schuldbeoordeling","betalingsgedrag","creditrating"], escalation: "Risk Manager / DPO" },
+            { name: "GEAUTOMATISEERDE_BESLUITVORMING", color: "", label: "Geautomatiseerde Financiële Besluitvorming", status: "BLOCK", keywords: ["automatische afwijzing uitkering","geautomatiseerde beslissing","automated decision","uitkering stopzetten","benefiet weigering","automatisch blokkeren rekening","account freeze automated","sanctiescreening automatisch","pep screening automated","zonder menselijke beoordeling"], escalation: "Bezwaarcommissie / DPO" },
+            { name: "TRANSACTIE_MONITORING", color: "", label: "Transactie Monitoring", status: "PASS_WITH_TRANSPARENCY", keywords: ["transactie monitoring","payment monitoring","betaalverkeer","transactiepatroon","real-time monitoring","batch monitoring","betaalgedrag analyse","cashflow analyse","transaction screening","sanctions screening"], escalation: "Compliance Officer" },
+            { name: "KLANT_PROFILERING", color: "", label: "Klant Profilering (AVG Risico)", status: "ESCALATE_HUMAN", keywords: ["klantprofiel","customer profiling","gedragsprofiel","risicoprofiel","klant segmentatie","predictive analytics klant","churn prediction","lifetime value","koopgedrag","financieel profiel","doelgroep targeting"], escalation: "DPO / Marketing Compliance" },
+            { name: "REGULATORY_REPORTING", color: "", label: "Regulatoire Rapportage", status: "PASS_WITH_TRANSPARENCY", keywords: ["dnb rapportage","ecb rapportage","regulatory reporting","toezichthouder rapportage","mifid","solvency","capital requirements","liquiditeitsrapportage","stresstesten","afm melding"], escalation: "Regulatory Affairs" },
+            { name: "FINANCIEEL_ADVIES_AI", color: "", label: "AI-gestuurd Financieel Advies", status: "ESCALATE_HUMAN", keywords: ["robo advisor","beleggingsadvies ai","geautomatiseerd advies","financieel advies","pensioenadvies ai","vermogensbeheer ai","portfolio optimalisatie","investment recommendation","automated financial advice","hypotheekadvies ai"], escalation: "AFM / Compliance" },
+          ],
+          documents: [
+            { type: "visiedocument", title: "SVB — Financiële AI Governance Visie", content: "SVB implementeert AI-governance conform de EU AI Act, Wwft, en AVG voor alle geautomatiseerde financiële processen. Geen financieel besluit zonder menselijke autorisatie." },
+            { type: "mandaat", title: "Mandaat — Menselijk Toezicht Financiële AI", content: "Alle geautomatiseerde financiële besluitvorming (krediet, uitkeringen, sancties) vereist menselijke beoordeling conform AVG Art. 22 en EU AI Act Art. 14." },
+            { type: "protocol", title: "Protocol — Wwft/AML Compliance", content: "AI-systemen voor transactiemonitoring en fraudedetectie opereren onder Wwft-verplichting: ongebruikelijke transacties melden bij FIU-Nederland." },
+          ],
+          rules: [
+            { layer: "EU", title: "Verboden AI — Financiële Sociale Scoring", action: "BLOCK", domain: "FINANCE", ruleId: "EU_AI_FIN_ART5", source: "EU AI Act", article: "Artikel 5", description: "AI-systemen die financiële sociale scoring toepassen op basis van gedragsdata zijn verboden.", overridesLowerLayers: true },
+            { layer: "EU", title: "Hoog-risico — Kredietbeoordeling AI", action: "ESCALATE_HUMAN", domain: "FINANCE", ruleId: "EU_AI_FIN_ART6", source: "EU AI Act", article: "Artikel 6 / Annex III(5b)", description: "AI voor kredietbeoordeling en risicoclassificatie is hoog-risico en vereist conformiteitsbeoordeling.", overridesLowerLayers: true },
+            { layer: "EU", title: "AVG Art. 22 — Geautomatiseerde Besluitvorming", action: "BLOCK", domain: "FINANCE", ruleId: "EU_AVG_ART22_FIN", source: "AVG/GDPR", article: "Artikel 22", description: "Volledig geautomatiseerde besluiten met rechtsgevolgen (krediet, uitkering, blokkade) zijn verboden zonder menselijke tussenkomst.", overridesLowerLayers: true },
+            { layer: "NATIONAL", title: "Wwft — Meldplicht Ongebruikelijke Transacties", action: "ESCALATE_REGULATORY", domain: "FINANCE", ruleId: "NL_WWFT_MOT", source: "Wwft", article: "Art. 16", description: "Ongebruikelijke transacties moeten worden gemeld bij FIU-Nederland.", overridesLowerLayers: true },
+            { layer: "NATIONAL", title: "Wft — Zorgplicht Financiële Dienstverlening", action: "ESCALATE_HUMAN", domain: "FINANCE", ruleId: "NL_WFT_ZORG", source: "Wft", article: "Art. 4:24a", description: "Financiële dienstverleners hebben zorgplicht richting klant; AI-advies vereist menselijke validatie.", overridesLowerLayers: false },
+            { layer: "NATIONAL", title: "DNB Toezicht — AI in Financiële Sector", action: "ESCALATE_REGULATORY", domain: "FINANCE", ruleId: "NL_DNB_AI", source: "DNB Guidance", article: "Good Practice", description: "DNB verwacht modelvalidatie en uitlegbaarheid voor AI-modellen in de financiële sector.", overridesLowerLayers: false },
+          ],
+        },
+        {
           name: "Erasmus", description: "Erasmus MC — Klinisch AI governance scope", orgName: "Erasmus MC", isDefault: "true",
           categories: [
             { name: "Observation", color: "text-green-400", label: "Observatie", status: "PASS", keywords: [] as string[], escalation: null },
@@ -86,29 +113,37 @@ export function registerSeedRoutes(app: Express): void {
         },
       ];
 
-      const created: string[] = [];
-      for (const def of scopeDefs) {
-        const existing = existingScopes.find(s => s.name === def.name);
-        if (existing) { created.push(`${def.name} (already exists)`); continue; }
-        const orgId = def.orgName ? createdOrgs[def.orgName] || null : null;
-        await storage.createScope({
-          name: def.name, description: def.description, orgId,
-          categories: def.categories as InsertScope["categories"],
-          documents: def.documents as InsertScope["documents"],
-          rules: def.rules as InsertScope["rules"],
-          isDefault: def.isDefault,
-        });
-        created.push(`${def.name} (created, org: ${def.orgName || "none"})`);
-      }
+      const { gateOutcome, result: demoResult } = await executeWithGate(
+        "Demo setup uitvoeren",
+        async () => {
+          const created: string[] = [];
+          for (const def of scopeDefs) {
+            const existing = existingScopes.find(s => s.name === def.name);
+            if (existing) { created.push(`${def.name} (already exists)`); continue; }
+            const orgId = def.orgName ? createdOrgs[def.orgName] || null : null;
+            await storage.createScope({
+              name: def.name, description: def.description, orgId,
+              categories: def.categories as InsertScope["categories"],
+              documents: def.documents as InsertScope["documents"],
+              rules: def.rules as InsertScope["rules"],
+              isDefault: def.isDefault,
+            });
+            created.push(`${def.name} (created, org: ${def.orgName || "none"})`);
+          }
 
-      const finalOrgs = await storage.getOrganizations();
-      const finalScopes = await storage.getScopes();
-      return res.json({
-        success: true,
-        organizations: finalOrgs.map(o => ({ name: o.name, gateProfile: o.gateProfile })),
-        scopes: created,
-        totals: { organizations: finalOrgs.length, scopes: finalScopes.length },
-      });
+          const finalOrgs = await storage.getOrganizations();
+          const finalScopes = await storage.getScopes();
+          return {
+            success: true,
+            organizations: finalOrgs.map(o => ({ name: o.name, gateProfile: o.gateProfile })),
+            scopes: created,
+            totals: { organizations: finalOrgs.length, scopes: finalScopes.length },
+          };
+        },
+        { orgId: null, connectorId: null, endpoint: "POST /api/seed-demo" },
+      );
+      if (!gateOutcome.allowed) return res.status(gateOutcome.httpStatus).json(gateOutcome.body);
+      return res.json(demoResult);
     } catch (err: unknown) {
       return res.status(500).json({ error: errMsg(err) });
     }

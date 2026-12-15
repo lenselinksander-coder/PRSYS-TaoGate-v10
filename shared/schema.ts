@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { pgTable, text, varchar, timestamp, jsonb, integer } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, timestamp, jsonb, integer, boolean } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -57,6 +57,26 @@ export const ingestMetaSchema = z.object({
 
 export type IngestMeta = z.infer<typeof ingestMetaSchema>;
 
+// ── Scope metadata (operational TaoGate parameters) ────────
+// Persisted from scope_meta block in CoVe / TaoGate v10 import format.
+// If present, gate-pipeline falls back to these instead of org-level defaults.
+export const scopeMetaSchema = z.object({
+  /** TI minimum threshold for this scope (0–1) */
+  tiMin: z.number().min(0).max(1).optional(),
+  /** S-threshold for Vector Engine */
+  sectorThreshold: z.number().min(0).max(1).optional(),
+  /** α/β/γ weights for TI calculation */
+  tiWeights: z.object({
+    alpha: z.number(),
+    beta: z.number(),
+    gamma: z.number(),
+  }).optional(),
+  /** Sector gate profile override */
+  gateProfile: z.string().optional(),
+});
+
+export type ScopeMeta = z.infer<typeof scopeMetaSchema>;
+
 export const gateProfiles = ["CLINICAL", "GENERAL", "FINANCIAL", "LEGAL", "EDUCATIONAL", "CUSTOM"] as const;
 export type GateProfile = typeof gateProfiles[number];
 
@@ -103,7 +123,12 @@ export const scopes = pgTable("scopes", {
   documents: jsonb("documents").notNull().$type<ScopeDocument[]>().default([]),
   rules: jsonb("rules").notNull().$type<ScopeRule[]>().default([]),
   ingestMeta: jsonb("ingest_meta").$type<IngestMeta>(),
+  scopeMeta: jsonb("scope_meta").$type<ScopeMeta>(),
   isDefault: text("is_default").default("false"),
+  /** Positie van deze scope in het multi-tape deck (0 = hoogste prioriteit, Tape 0 verplicht) */
+  tapeNumber: integer("tape_number"),
+  /** true = deze scope is actief als tape-scope in het multi-tape deck van de organisatie */
+  isTapeScope: boolean("is_tape_scope").notNull().default(false),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
@@ -114,6 +139,7 @@ export const insertScopeSchema = createInsertSchema(scopes, {
   rules: z.array(scopeRuleSchema).optional(),
   status: z.enum(scopeStatuses).optional(),
   ingestMeta: ingestMetaSchema.optional(),
+  scopeMeta: scopeMetaSchema.optional(),
 }).omit({
   id: true,
   createdAt: true,
@@ -176,6 +202,9 @@ export type Connector = typeof connectors.$inferSelect;
 // must be machine-readable in the audit trail.
 // TASK5_INVARIANT: every gate decision must be
 // traceable to a specific rule_id or explicitly null (default).
+export const dpiaLevels = [0, 1, 2, 3, 4, 5] as const;
+export type DpiaLevel = typeof dpiaLevels[number];
+
 export const intents = pgTable("intents", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   orgId: varchar("org_id"),
@@ -190,8 +219,13 @@ export const intents = pgTable("intents", {
   escalation: text("escalation"),
   ruleId: text("rule_id"),
   processingMs: integer("processing_ms"),
+  dpiaLevel: integer("dpia_level"),
   lexiconSource: text("lexicon_source").notNull().default("internal"),
+  // TODO: lexiconDeterministic — string ("true"/"false") door de hele codebase.
+  // Bij volgende schema-versie migreren naar boolean. Niet nu.
   lexiconDeterministic: text("lexicon_deterministic").notNull().default("true"),
+  subjectRef: varchar("subject_ref"),
+  subjectRefType: varchar("subject_ref_type"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 

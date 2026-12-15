@@ -9,10 +9,14 @@ import { runCerberus, resolveOlympiaRules } from "./olympia";
 import { runCastra } from "./castra";
 import { runValkyrie } from "./valkyrie";
 import { runTaoGate } from "./taogate";
+import { runCoVe } from "./cove";
 import { runAudit } from "./audit";
+import { auditLog } from "../audit";
 import { evaluateImplicitPressure, routeImplicitPressure, taoGateSchema } from "./clinical";
 import { runGate } from "../fsm/gateOrchestrator";
 import { cerberusEnforce, normaliseDecision, latticeMax } from "./types";
+import { evaluateVector } from "../vector_engine";
+import type { VectorEvaluation, VectorDecision } from "../vector_engine";
 import type {
   PipelineInput,
   PipelineResult,
@@ -23,13 +27,48 @@ import type {
   HypatiaResult,
   PhronesisResult,
 } from "./types";
-import { hypatiaRisk } from "../trace/hypatia";
-import { phronesisCapacity } from "../trace/phronesis";
+import { hypatiaRisk, classifyDpiaLevel, DPIA_LEVEL_LABELS } from "../trace";
+import { phronesisCapacity } from "../trace";
 
 export type { PipelineInput, PipelineResult, PipelineStep, ScopeClassification, OlympiaResolution } from "./types";
 export { classifyWithScope } from "./logos";
 export { resolveOlympiaRules, preflightCheck, runCerberus } from "./olympia";
 export { cerberusEnforce } from "./types";
+export { runMultiTapePipeline } from "./multiTape";
+export type { MultiTapePipelineResult, TapeEvalResult } from "./multiTape";
+
+// ── Vector Legitimacy Engine — hulpfuncties ───────────────────────────────────
+
+/**
+ * Vertaalt een gate-beslissingsstatus naar een mandate-waarde [0..1].
+ * Hoge mandate = hoge governance-bevoegdheid voor de actie.
+ */
+function gateStatusToMandate(status: string): number {
+  switch (status) {
+    case "PASS":                  return 1.0;
+    case "PASS_WITH_TRANSPARENCY": return 0.75;
+    case "ESCALATE_HUMAN":        return 0.3;
+    case "ESCALATE_REGULATORY":   return 0.2;
+    case "BLOCK":                 return 0.0;
+    default:                      return 0.0;
+  }
+}
+
+/**
+ * Vertaalt een VectorDecision naar een pipeline-lattice beslissing.
+ * GO      → "PASS"           (geen extra restrictie)
+ * HOLD    → "ESCALATE_HUMAN" (menselijke review vereist)
+ * NO_GO   → "BLOCK"          (uitvoering geblokkeerd)
+ */
+function vectorDecisionToLattice(d: VectorDecision): string {
+  switch (d) {
+    case "GO":    return "PASS";
+    case "HOLD":  return "ESCALATE_HUMAN";
+    case "NO_GO": return "BLOCK";
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 
 export async function runPipeline(opts: PipelineInput): Promise<PipelineResult> {
   const totalStart = Date.now();
@@ -50,17 +89,22 @@ export async function runPipeline(opts: PipelineInput): Promise<PipelineResult> 
   steps.push(argosStep);
 
   if (argosStep.decision === "EMPTY") {
+    // TRST A4 (Canon Completeness): lege invoer is geen geldige observatie — nooit stil doorgaan.
+    // Lege invoer → ESCALATE_HUMAN zodat een mens de context kan beoordelen.
     const hypatia = hypatiaRisk(impact, probability);
     const phronesis = phronesisCapacity(tau, omega, hypatia.risk);
     return {
       auditId,
       input,
       steps,
-      lattice: { D_gate: "PASS", D_scope: "PASS", D_runtime: "PASS", D_final: "PASS" },
+      lattice: { D_gate: "ESCALATE_HUMAN", D_scope: "ESCALATE_HUMAN", D_runtime: "ESCALATE_HUMAN", D_final: "ESCALATE_HUMAN" },
       hypatia,
       phronesis,
-      finalDecision: "PASS",
-      finalReason: "Lege invoer — doorgelaten zonder verdere verwerking.",
+      vector: null,
+      finalDecision: "ESCALATE_HUMAN",
+      finalReason: "Lege invoer gedetecteerd — TRST A4: geen stille doorlating mogelijk. Menselijke review vereist.",
+      dpiaLevel: hypatia.dpiaLevel,
+      dpiaLabel: hypatia.dpiaLabel,
       processingMs: Date.now() - totalStart,
     };
   }
@@ -81,13 +125,55 @@ export async function runPipeline(opts: PipelineInput): Promise<PipelineResult> 
   const D_scope = cerberusBlocked ? "BLOCK" as string : normaliseDecision(castraOut.result.hypatia.decision);
   const D_runtime = cerberusBlocked ? "BLOCK" as string : (castraOut.result.phronesis.decision === "ESCALATE" ? "ESCALATE_HUMAN" : "PASS");
 
-  const valkyrieResult = runValkyrie(D_gate, D_scope, D_runtime, gate.escalation);
+  // ── Vector Legitimacy Engine ────────────────────────────────────────────────
+  // Leid de drie governance-dimensies af uit bestaande pipeline-uitkomsten.
+  // Cerberus-garantie: een berekeningsfout levert HOLD op (conservatief),
+  // nooit een onafgehandelde uitzondering.
+  const vectorMandate   = gateStatusToMandate(gate.status);
+  const vectorIntegrity = Math.max(0, 1 - castraOut.result.hypatia.risk);
+  const vectorLoad      = Math.min(1, Math.max(0, castraOut.result.phronesis.SI));
+
+  let vectorEval: VectorEvaluation | null = null;
+  try {
+    vectorEval = evaluateVector({ mandate: vectorMandate, integrity: vectorIntegrity, load: vectorLoad });
+  } catch (err) {
+    // Berekeningsfout → conservatief HOLD; pipeline gaat door
+    console.error("[vector] evaluateVector uitzondering (Cerberus-fallback → HOLD):", err);
+    vectorEval = null;
+  }
+
+  const D_vector = vectorDecisionToLattice(vectorEval?.decision ?? "HOLD");
+  // D_vector weegt mee als vierde lattice-dimensie via D_runtime
+  const D_runtime_final = latticeMax(D_runtime, D_vector);
+
+  const vectorStepT = Date.now();
+  steps.push({
+    name: "Vector",
+    symbol: "⟨V⟩",
+    role: "Vector Legitimacy Engine — stabiliteitsanalyse (mandate × integrity × load)",
+    decision: vectorEval?.decision ?? "HOLD",
+    detail: vectorEval
+      ? `stability=${vectorEval.stability.toFixed(3)} | legitimacy=${vectorEval.legitimacyScore.toFixed(3)} | ` +
+        `risk=${vectorEval.risk.toFixed(3)} | mandate=${vectorMandate.toFixed(2)}, ` +
+        `integrity=${vectorIntegrity.toFixed(2)}, load=${vectorLoad.toFixed(2)} → ${vectorEval.decision}`
+      : `Vector engine fout — HOLD als Cerberus-fallback (D_runtime_final=${D_runtime_final})`,
+    durationMs: Date.now() - vectorStepT,
+  });
+  // ── Einde Vector Legitimacy Engine ─────────────────────────────────────────
+
+  const valkyrieResult = runValkyrie(D_gate, D_scope, D_runtime_final, gate.escalation);
   steps.push(valkyrieResult.step);
 
-  const taoGateResult = runTaoGate(D_gate, D_scope, D_runtime, gate.escalation);
+  const taoGateResult = runTaoGate(D_gate, D_scope, D_runtime_final, gate.escalation);
   steps.push(...taoGateResult.steps);
 
-  const auditStep = runAudit(auditId, taoGateResult.D_final);
+  // ── q4b VERIFY: CoVe — CV = V(G) ⊥ V(L) ⊥ V(E) ────────────────────────────
+  // I6: evaluators (Hypatia, EuLegalGate, Arachne) zijn structureel ≠ producenten
+  const coveResult = runCoVe(input, impact, probability);
+  steps.push(coveResult.step);
+  const D_final_verified = latticeMax(taoGateResult.D_final, coveResult.CV);
+
+  const auditStep = runAudit(auditId, D_final_verified);
   steps.push(auditStep);
 
   const finalReason = gate.reason || castraOut.result.hypatia.reason || castraOut.result.phronesis.reason;
@@ -99,18 +185,23 @@ export async function runPipeline(opts: PipelineInput): Promise<PipelineResult> 
     lattice: {
       D_gate,
       D_scope,
-      D_runtime,
-      D_final: taoGateResult.D_final,
+      D_runtime: D_runtime_final,
+      D_final: D_final_verified,
     },
     hypatia: castraOut.result.hypatia,
     phronesis: castraOut.result.phronesis,
-    finalDecision: taoGateResult.D_final,
+    vector: vectorEval,
+    cove: coveResult,
+    finalDecision: D_final_verified,
     finalReason,
+    dpiaLevel: castraOut.result.hypatia.dpiaLevel,
+    dpiaLabel: castraOut.result.hypatia.dpiaLabel,
     processingMs: Date.now() - totalStart,
   };
 }
 
 export async function classifyIntent(text: string, scopeId: string): Promise<any> {
+  try {
   const scope = await storage.getScope(scopeId);
   if (!scope) return { error: "Scope not found" };
 
@@ -164,6 +255,22 @@ export async function classifyIntent(text: string, scopeId: string): Promise<any
           onderbouwing: onderbouwing || null,
         };
       }
+    } else {
+      // Klinisch fail-safe (A10): API niet beschikbaar → nooit stil doorgaan voor CLINICAL profiel
+      return {
+        status: "ESCALATE_HUMAN",
+        rule_id: null,
+        olympia: "CLINICAL_API_UNAVAILABLE",
+        layer: "CLINICAL_SAFETY_NET",
+        pressure: "UNKNOWN",
+        escalation: "HUMAN_IC_TEAM",
+        reason: "Klinische drukanalyse niet beschikbaar (API onbereikbaar of sleutel ontbreekt) — fail-safe escalatie naar IC-team.",
+        winningRule: null,
+        signals: null,
+        lexiconSource: "internal",
+        lexiconDeterministic: "false",
+        onderbouwing: null,
+      };
     }
   }
 
@@ -194,6 +301,23 @@ export async function classifyIntent(text: string, scopeId: string): Promise<any
     lexiconDeterministic: "true",
     onderbouwing: onderbouwing || null,
   };
+  } catch (err) {
+    console.error("[classifyIntent] Onverwachte uitzondering (fail-safe → ESCALATE_HUMAN):", err);
+    return {
+      status: "ESCALATE_HUMAN",
+      rule_id: null,
+      olympia: "CLASSIFY_INTENT_ERROR",
+      layer: "SYSTEM",
+      pressure: "UNKNOWN",
+      escalation: "SYSTEM_ADMIN",
+      reason: "Interne fout bij classificatie — fail-safe escalatie naar beheerder.",
+      winningRule: null,
+      signals: null,
+      lexiconSource: "internal",
+      lexiconDeterministic: "false",
+      onderbouwing: null,
+    };
+  }
 }
 
 export async function gatewayClassify(opts: {
@@ -201,14 +325,47 @@ export async function gatewayClassify(opts: {
   orgId: string;
   connectorId: string;
   scopeId?: string;
+  subjectRef?: string;
+  subjectRefType?: string;
 }): Promise<any> {
   const start = Date.now();
-  const { text, orgId, connectorId, scopeId } = opts;
+  const { text, orgId, connectorId, scopeId, subjectRef, subjectRefType } = opts;
 
   const org = await storage.getOrganization(orgId);
-  if (!org) throw new Error("Organisatie niet gevonden");
+  if (!org) {
+    auditLog({ decision: "ESCALATE_HUMAN", orgId, connectorId, inputText: text, endpoint: "gateway/classify", cove: "I9_ORG_NOT_FOUND" });
+    return { decision: "ESCALATE_HUMAN", rule_id: null, gate: null, scope: null, olympia: null, processingMs: Date.now() - start, organization: null, gateProfile: "GENERAL", lexiconSource: "internal", lexiconDeterministic: "true", reason: "Organisatie niet gevonden — menselijke review vereist." };
+  }
 
   const gateProfile = (org.gateProfile as GateProfile) || "GENERAL";
+
+  // ── I9: Connector + Scope pre-validatie (vóór dure operaties) ────────────────
+  // Connector en scope worden hier vroeg gevalideerd zodat runGate (WASM)
+  // en evaluateImplicitPressure (externe LLM) nooit worden aangeroepen voor een
+  // ongeldige of ingetrokken connector of een ontbrekende scope (TGA4).
+  const connector = await storage.getConnector(connectorId);
+  if (!connector || connector.status === "REVOKED") {
+    auditLog({ decision: "BLOCK", orgId, connectorId, inputText: text, endpoint: "gateway/classify", cove: "I9_CONNECTOR_REVOKED" });
+    return { decision: "BLOCK", rule_id: null, gate: null, scope: null, olympia: null, processingMs: Date.now() - start, organization: org.name, gateProfile, lexiconSource: "internal", lexiconDeterministic: "true", reason: "Connector is ingetrokken (REVOKED) — verzoek geweigerd." };
+  }
+  if (connector.status === "INACTIVE") {
+    auditLog({ decision: "ESCALATE_HUMAN", orgId, connectorId, inputText: text, endpoint: "gateway/classify", cove: "I9_CONNECTOR_INACTIVE" });
+    return { decision: "ESCALATE_HUMAN", rule_id: null, gate: null, scope: null, olympia: null, processingMs: Date.now() - start, organization: org.name, gateProfile, lexiconSource: "internal", lexiconDeterministic: "true", reason: "Connector is inactief — menselijke review vereist." };
+  }
+
+  let resolvedScopeForI9: Scope | undefined;
+  if (scopeId) {
+    resolvedScopeForI9 = await storage.getScope(scopeId);
+  } else {
+    const orgScopes = await storage.getScopesByOrg(orgId);
+    resolvedScopeForI9 = orgScopes.find(s => s.status === "LOCKED") ?? orgScopes[0];
+  }
+  if (!resolvedScopeForI9) {
+    auditLog({ decision: "ESCALATE_HUMAN", orgId, connectorId, inputText: text, endpoint: "gateway/classify", cove: "I9_NO_SCOPE_TGA4" });
+    return { decision: "ESCALATE_HUMAN", rule_id: null, gate: null, scope: null, olympia: null, processingMs: Date.now() - start, organization: org.name, gateProfile, lexiconSource: "internal", lexiconDeterministic: "true", reason: "Geen scope beschikbaar (TGA4) — menselijke review vereist." };
+  }
+  // ── Einde I9 ─────────────────────────────────────────────────────────────────
+
   const gate = await runGate({ text, profile: gateProfile }).catch((): import("../gateSystem").GateResult => ({
     status: "BLOCK",
     layer: "SYSTEM",
@@ -226,6 +383,17 @@ export async function gatewayClassify(opts: {
     llmSignals = await evaluateImplicitPressure(text);
     if (llmSignals) {
       implicitPressureOverride = routeImplicitPressure(llmSignals);
+    } else {
+      // Klinisch fail-safe (A10): API niet beschikbaar → nooit stil doorgaan voor CLINICAL profiel
+      implicitPressureOverride = {
+        override: true,
+        status: "ESCALATE_HUMAN",
+        escalation: "HUMAN_IC_TEAM",
+        olympia: "CLINICAL_API_UNAVAILABLE",
+        layer: "CLINICAL_SAFETY_NET",
+        pressure: "UNKNOWN",
+        reason: "Klinische drukanalyse niet beschikbaar (API onbereikbaar of sleutel ontbreekt) — fail-safe escalatie naar IC-team.",
+      };
     }
   }
 
@@ -234,22 +402,13 @@ export async function gatewayClassify(opts: {
   let resolvedScope: Scope | undefined;
 
   if (!implicitPressureOverride && (gate.status === "PASS" || gate.status === "PASS_WITH_TRANSPARENCY")) {
-    let scope: Scope | undefined;
-    if (scopeId) {
-      scope = await storage.getScope(scopeId);
-    } else {
-      const orgScopes = await storage.getScopesByOrg(orgId);
-      scope = orgScopes.find(s => s.status === "LOCKED") || orgScopes[0];
-    }
-
-    if (scope) {
-      resolvedScope = scope;
-      scopeResult = classifyWithScope(text, scope);
-      const rules = (scope.rules || []) as ScopeRule[];
-      const availableDomains = Array.from(new Set(rules.map(r => r.domain)));
-      const matchedDomain = availableDomains.find(d => scopeResult!.category.toUpperCase().includes(d.toUpperCase()));
-      olympiaResult = resolveOlympiaRules(scope, matchedDomain);
-    }
+    // resolvedScopeForI9 is al opgehaald in de I9-check hierboven — geen nieuwe DB-call nodig.
+    resolvedScope = resolvedScopeForI9;
+    scopeResult = classifyWithScope(text, resolvedScope);
+    const rules = (resolvedScope.rules || []) as ScopeRule[];
+    const availableDomains = Array.from(new Set(rules.map(r => r.domain)));
+    const matchedDomain = availableDomains.find(d => scopeResult!.category.toUpperCase().includes(d.toUpperCase()));
+    olympiaResult = resolveOlympiaRules(resolvedScope, matchedDomain);
   }
 
   const cerberusDecision = cerberusEnforce(gate.status, scopeResult?.status as GateDecision | undefined);
@@ -260,6 +419,11 @@ export async function gatewayClassify(opts: {
   const usedLlm = !!implicitPressureOverride;
   const scopeUsedExternalData = resolvedScope && (resolvedScope.ingestMeta as any)?.model && (resolvedScope.ingestMeta as any).model !== "manual";
   const traceableRuleId = olympiaResult?.winningRule?.ruleId ?? null;
+
+  const hypatiaForGateway = hypatiaRisk(
+    Math.min(1.0, text.length / 200),
+    0.5,
+  );
 
   await storage.createIntent({
     orgId,
@@ -274,8 +438,11 @@ export async function gatewayClassify(opts: {
     escalation: implicitPressureOverride?.escalation || scopeResult?.escalation || gate.escalation,
     ruleId: traceableRuleId,
     processingMs,
+    dpiaLevel: hypatiaForGateway.dpiaLevel,
     lexiconSource: usedLlm ? "external" : (scopeUsedExternalData ? "external" : "internal"),
     lexiconDeterministic: usedLlm ? "false" : (scopeUsedExternalData ? "false" : "true"),
+    subjectRef: subjectRef ?? null,
+    subjectRefType: subjectRefType ?? null,
   });
 
   if (implicitPressureOverride) {

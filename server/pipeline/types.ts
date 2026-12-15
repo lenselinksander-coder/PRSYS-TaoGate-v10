@@ -1,11 +1,13 @@
 import type { GateProfile, GateDecision, Scope, ScopeRule, RuleLayer } from "@shared/schema";
-import type { HypatiaResult } from "../trace/hypatia";
-import type { PhronesisResult } from "../trace/phronesis";
+import type { HypatiaResult, DpiaLevel } from "../trace";
+import type { PhronesisResult } from "../trace";
 import type { GateResult } from "../gateSystem";
+import type { VectorEvaluation } from "../vector_engine";
 
 export type { GateResult } from "../gateSystem";
-export type { HypatiaResult } from "../trace/hypatia";
-export type { PhronesisResult } from "../trace/phronesis";
+export type { HypatiaResult, DpiaLevel } from "../trace";
+export type { PhronesisResult } from "../trace";
+export type { VectorEvaluation } from "../vector_engine";
 
 export const DECISION_ORDER = ["PASS", "PASS_WITH_TRANSPARENCY", "ESCALATE_HUMAN", "ESCALATE_REGULATORY", "BLOCK"] as const;
 export type LatticeDecision = typeof DECISION_ORDER[number];
@@ -65,6 +67,15 @@ export type PipelineLattice = {
   D_final: string;
 };
 
+export type CoVeResult = {
+  V_G: string;     // Gate-verificatie via Hypatia
+  V_L: string;     // Legal-verificatie via EuLegalGate
+  V_E: string;     // Executie-verificatie via Arachne
+  CV: string;      // Compositie = latticeMax(V_G, V_L, V_E)
+  failed: boolean; // true als één pad een fout veroorzaakte (I6: nooit stilte)
+  step: PipelineStep;
+};
+
 export type PipelineResult = {
   auditId: string;
   input: string;
@@ -72,9 +83,14 @@ export type PipelineResult = {
   lattice: PipelineLattice;
   hypatia: HypatiaResult;
   phronesis: PhronesisResult;
+  /** Vector Legitimacy Engine evaluatie — null bij vroege pipeline-afbreking (lege invoer) */
+  vector: VectorEvaluation | null;
   finalDecision: string;
   finalReason: string;
+  dpiaLevel: DpiaLevel;
+  dpiaLabel: string;
   processingMs: number;
+  cove?: CoVeResult;
 };
 
 export type ScopeClassification = {

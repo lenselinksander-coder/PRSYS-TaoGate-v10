@@ -1,9 +1,10 @@
 import type { Express } from "express";
 import { z } from "zod";
 import { storage } from "../storage";
-import type { InsertScope } from "@shared/schema";
+import type { InsertScope, ScopeMeta } from "@shared/schema";
 import { repairPdfJson, extractJsonObject, structurePdfText } from "../services/pdfParser";
 import { researchTopic, extractScopeFromResearch } from "../perplexity";
+import { executeWithGate } from "../gateSystem";
 
 function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -14,31 +15,55 @@ const pdfParseSchema = z.object({
   fileName: z.string().optional(),
 });
 
+const importCategorySchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  status: z.enum(["PASS", "PASS_WITH_TRANSPARENCY", "ESCALATE_HUMAN", "ESCALATE_REGULATORY", "BLOCK"]),
+  escalation: z.string().nullable().optional().default(null),
+  keywords: z.array(z.string()).optional().default([]),
+});
+
+const importRuleSchema = z.object({
+  ruleId: z.string(),
+  layer: z.enum(["EU", "NATIONAL", "REGIONAL", "MUNICIPAL"]),
+  domain: z.string(),
+  title: z.string(),
+  description: z.string(),
+  action: z.enum(["PASS", "PASS_WITH_TRANSPARENCY", "ESCALATE_HUMAN", "ESCALATE_REGULATORY", "BLOCK"]),
+  overridesLowerLayers: z.boolean().optional().default(false),
+  source: z.string().optional().default(""),
+  sourceUrl: z.string().optional().default(""),
+  article: z.string().optional().default(""),
+  citation: z.string().optional().default(""),
+  qTriad: z.enum(["Mens×Mens", "Mens×Systeem", "Systeem×Systeem"]).optional(),
+});
+
+const importDocumentSchema = z.object({
+  type: z.enum(["visiedocument", "mandaat", "huisregel", "protocol", "overig"]),
+  title: z.string(),
+  content: z.string(),
+});
+
+const importScopeMetaSchema = z.object({
+  ti_min: z.number().optional(),
+  sector_threshold: z.number().optional(),
+  ti_weights: z.object({ alpha: z.number(), beta: z.number(), gamma: z.number() }).optional(),
+  gate_profile: z.string().optional(),
+}).optional();
+
 const importJsonSchema = z.object({
   orgId: z.string(),
   name: z.string().min(1),
   description: z.string().optional(),
+  categories: z.array(importCategorySchema).optional().default([]),
+  rules: z.array(importRuleSchema).optional().default([]),
+  documents: z.array(importDocumentSchema).optional().default([]),
+  scope_meta: importScopeMetaSchema,
   data: z.object({
-    categories: z.array(z.object({
-      name: z.string(), label: z.string(),
-      status: z.enum(["PASS", "PASS_WITH_TRANSPARENCY", "ESCALATE_HUMAN", "ESCALATE_REGULATORY", "BLOCK"]),
-      escalation: z.string().nullable().optional().default(null),
-      keywords: z.array(z.string()).optional().default([]),
-    })).optional().default([]),
-    rules: z.array(z.object({
-      ruleId: z.string(), layer: z.enum(["EU", "NATIONAL", "REGIONAL", "MUNICIPAL"]),
-      domain: z.string(), title: z.string(), description: z.string(),
-      action: z.enum(["PASS", "PASS_WITH_TRANSPARENCY", "ESCALATE_HUMAN", "ESCALATE_REGULATORY", "BLOCK"]),
-      overridesLowerLayers: z.boolean().optional().default(false),
-      source: z.string().optional().default(""), sourceUrl: z.string().optional().default(""),
-      article: z.string().optional().default(""), citation: z.string().optional().default(""),
-      qTriad: z.enum(["Mens×Mens", "Mens×Systeem", "Systeem×Systeem"]).optional(),
-    })).optional().default([]),
-    documents: z.array(z.object({
-      type: z.enum(["visiedocument", "mandaat", "huisregel", "protocol", "overig"]),
-      title: z.string(), content: z.string(),
-    })).optional().default([]),
-  }),
+    categories: z.array(importCategorySchema).optional().default([]),
+    rules: z.array(importRuleSchema).optional().default([]),
+    documents: z.array(importDocumentSchema).optional().default([]),
+  }).optional(),
 });
 
 const importCsvSchema = z.object({
@@ -166,14 +191,34 @@ export function registerImportRoutes(app: Express): void {
     const parsed = importJsonSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
     try {
-      const { orgId, name, description, data } = parsed.data;
+      const { orgId, name, description, data, scope_meta: scopeMeta } = parsed.data;
+      const categories = parsed.data.categories.length ? parsed.data.categories : (data?.categories ?? []);
+      const rules = parsed.data.rules.length ? parsed.data.rules : (data?.rules ?? []);
+      const documents = parsed.data.documents.length ? parsed.data.documents : (data?.documents ?? []);
       const org = await storage.getOrganization(orgId);
       if (!org) return res.status(404).json({ error: "Organisatie niet gevonden" });
-      const scope = await storage.createScope({
-        name, description: description || `Geïmporteerd dataset voor ${org.name}`, status: "DRAFT", orgId,
-        categories: data.categories, rules: data.rules, documents: data.documents,
-        ingestMeta: { query: `Import: ${name}`, citations: [], researchedAt: new Date().toISOString(), model: "import-json", gaps: [] },
-      });
+      const scopeMetaMapped: ScopeMeta | undefined = scopeMeta ? {
+        tiMin: scopeMeta.ti_min,
+        sectorThreshold: scopeMeta.sector_threshold,
+        tiWeights: scopeMeta.ti_weights,
+        gateProfile: scopeMeta.gate_profile,
+      } : undefined;
+      const { gateOutcome, result: scope } = await executeWithGate(
+        `JSON import aanmaken: ${name}`,
+        () => storage.createScope({
+          name,
+          description: description || `Geïmporteerd dataset voor ${org.name}`,
+          status: "DRAFT",
+          orgId,
+          categories,
+          rules,
+          documents,
+          scopeMeta: scopeMetaMapped,
+          ingestMeta: { query: `Import: ${name}`, citations: [], researchedAt: new Date().toISOString(), model: "import-json", gaps: [] },
+        }),
+        { orgId, connectorId: null, endpoint: "POST /api/import/json" },
+      );
+      if (!gateOutcome.allowed) return res.status(gateOutcome.httpStatus).json(gateOutcome.body);
       return res.status(201).json(scope);
     } catch (err: unknown) {
       return res.status(500).json({ error: errMsg(err) || "Import mislukt" });
@@ -232,11 +277,16 @@ export function registerImportRoutes(app: Express): void {
         }
       }
 
-      const scope = await storage.createScope({
-        name, description: description || `CSV import voor ${org.name}`, status: "DRAFT", orgId,
-        categories, rules, documents: [],
-        ingestMeta: { query: `CSV Import: ${name}`, citations: [], researchedAt: new Date().toISOString(), model: "import-csv", gaps: [] },
-      });
+      const { gateOutcome, result: scope } = await executeWithGate(
+        `CSV import aanmaken: ${name}`,
+        () => storage.createScope({
+          name, description: description || `CSV import voor ${org.name}`, status: "DRAFT", orgId,
+          categories, rules, documents: [],
+          ingestMeta: { query: `CSV Import: ${name}`, citations: [], researchedAt: new Date().toISOString(), model: "import-csv", gaps: [] },
+        }),
+        { orgId, connectorId: null, endpoint: "POST /api/import/csv" },
+      );
+      if (!gateOutcome.allowed) return res.status(gateOutcome.httpStatus).json(gateOutcome.body);
       return res.status(201).json({ scope, imported: { categories: categories.length, rules: rules.length } });
     } catch (err: unknown) {
       return res.status(500).json({ error: errMsg(err) || "CSV import mislukt" });

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { storage } from "../storage";
 import { insertScopeSchema } from "@shared/schema";
 import { resolveOlympiaRules, preflightCheck } from "../pipeline";
+import { executeWithGate } from "../gateSystem";
 
 export function registerScopeRoutes(app: Express): void {
   app.get("/api/scopes", async (req, res) => {
@@ -28,20 +29,36 @@ export function registerScopeRoutes(app: Express): void {
   app.post("/api/scopes", async (req, res) => {
     const parsed = insertScopeSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    return res.status(201).json(await storage.createScope(parsed.data));
+    const { gateOutcome, result } = await executeWithGate(
+      `Scope aanmaken: ${parsed.data.name}`,
+      () => storage.createScope(parsed.data),
+      { orgId: parsed.data.orgId ?? null, connectorId: null, endpoint: "POST /api/scopes" },
+    );
+    if (!gateOutcome.allowed) return res.status(gateOutcome.httpStatus).json(gateOutcome.body);
+    return res.status(201).json(result);
   });
 
   app.put("/api/scopes/:id", async (req, res) => {
     const parsed = insertScopeSchema.partial().safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-    const scope = await storage.updateScope(req.params.id, parsed.data);
-    if (!scope) return res.status(404).json({ error: "Scope not found" });
-    return res.json(scope);
+    const { gateOutcome, result } = await executeWithGate(
+      `Scope bijwerken: ${req.params.id}`,
+      () => storage.updateScope(req.params.id, parsed.data),
+      { orgId: parsed.data.orgId ?? null, connectorId: null, endpoint: "PUT /api/scopes/:id" },
+    );
+    if (!gateOutcome.allowed) return res.status(gateOutcome.httpStatus).json(gateOutcome.body);
+    if (!result) return res.status(404).json({ error: "Scope not found" });
+    return res.json(result);
   });
 
   app.delete("/api/scopes/:id", async (req, res) => {
-    const deleted = await storage.deleteScope(req.params.id);
-    if (!deleted) return res.status(404).json({ error: "Scope not found" });
+    const { gateOutcome, result } = await executeWithGate(
+      `Scope verwijderen: ${req.params.id}`,
+      () => storage.deleteScope(req.params.id),
+      { orgId: null, connectorId: null, endpoint: "DELETE /api/scopes/:id" },
+    );
+    if (!gateOutcome.allowed) return res.status(gateOutcome.httpStatus).json(gateOutcome.body);
+    if (!result) return res.status(404).json({ error: "Scope not found" });
     return res.json({ success: true });
   });
 

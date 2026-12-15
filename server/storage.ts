@@ -22,6 +22,7 @@ export interface IStorage {
   updateScope(id: string, scope: Partial<InsertScope>): Promise<Scope | undefined>;
   deleteScope(id: string): Promise<boolean>;
   getDefaultScope(): Promise<Scope | undefined>;
+  getTapeScopesByOrg(orgId: string): Promise<Scope[]>;
 
   createOrganization(org: InsertOrganization): Promise<Organization>;
   getOrganizations(): Promise<Organization[]>;
@@ -43,6 +44,8 @@ export interface IStorage {
   createIntent(intent: InsertIntent): Promise<Intent>;
   getIntents(orgId?: string, limit?: number): Promise<Intent[]>;
   getIntentStats(orgId?: string): Promise<{ total: number; passed: number; blocked: number; escalated: number }>;
+  getIntentsBySubjectRef(subjectRefHash: string): Promise<Pick<Intent, "id" | "decision" | "category" | "layer" | "reason" | "ruleId" | "dpiaLevel" | "escalation" | "createdAt">[]>;
+  getHerautFeed(limit?: number): Promise<{ decision: string; category: string | null; layer: string | null; dpiaLevel: number | null; reasonShort: string | null; createdAt: Date }[]>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -109,6 +112,12 @@ export class DatabaseStorage implements IStorage {
   async getDefaultScope(): Promise<Scope | undefined> {
     const [result] = await db.select().from(scopes).where(eq(scopes.isDefault!, "true"));
     return result;
+  }
+
+  async getTapeScopesByOrg(orgId: string): Promise<Scope[]> {
+    return db.select().from(scopes)
+      .where(and(eq(scopes.orgId!, orgId), eq(scopes.isTapeScope, true), eq(scopes.status, "LOCKED")))
+      .orderBy(scopes.tapeNumber);
   }
 
   async upsertScopeRules(scopeId: string, rules: ScopeRule[]): Promise<Scope | undefined> {
@@ -253,6 +262,49 @@ export class DatabaseStorage implements IStorage {
       blocked: all.filter(i => i.decision === "BLOCK").length,
       escalated: all.filter(i => i.decision === "ESCALATE_HUMAN" || i.decision === "ESCALATE_REGULATORY").length,
     };
+  }
+
+  async getIntentsBySubjectRef(subjectRefHash: string): Promise<Pick<Intent, "id" | "decision" | "category" | "layer" | "reason" | "ruleId" | "dpiaLevel" | "escalation" | "createdAt">[]> {
+    const rows = await db
+      .select({
+        id: intents.id,
+        decision: intents.decision,
+        category: intents.category,
+        layer: intents.layer,
+        reason: intents.reason,
+        ruleId: intents.ruleId,
+        dpiaLevel: intents.dpiaLevel,
+        escalation: intents.escalation,
+        createdAt: intents.createdAt,
+      })
+      .from(intents)
+      .where(eq(intents.subjectRef!, subjectRefHash))
+      .orderBy(desc(intents.createdAt))
+      .limit(200);
+    return rows;
+  }
+
+  async getHerautFeed(limit = 50): Promise<{ decision: string; category: string | null; layer: string | null; dpiaLevel: number | null; reasonShort: string | null; createdAt: Date }[]> {
+    const rows = await db
+      .select({
+        decision: intents.decision,
+        category: intents.category,
+        layer: intents.layer,
+        dpiaLevel: intents.dpiaLevel,
+        reason: intents.reason,
+        createdAt: intents.createdAt,
+      })
+      .from(intents)
+      .orderBy(desc(intents.createdAt))
+      .limit(Math.min(limit, 200));
+    return rows.map(r => ({
+      decision: r.decision,
+      category: r.category,
+      layer: r.layer,
+      dpiaLevel: r.dpiaLevel,
+      reasonShort: r.reason ? r.reason.slice(0, 80) : null,
+      createdAt: r.createdAt,
+    }));
   }
 }
 

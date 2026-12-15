@@ -1,10 +1,10 @@
-import { hypatiaRisk, type HypatiaResult } from "../trace/hypatia";
-import { phronesisCapacity, type PhronesisResult } from "../trace/phronesis";
+import { hypatiaRisk, DPIA_LEVEL_LABELS, type HypatiaResult } from "../trace";
+import { phronesisCapacity, type PhronesisResult } from "../trace";
 import type { PipelineStep, CastraResult } from "./types";
 import { normaliseDecision } from "./types";
 
-export { hypatiaRisk } from "../trace/hypatia";
-export { phronesisCapacity } from "../trace/phronesis";
+export { hypatiaRisk } from "../trace";
+export { phronesisCapacity } from "../trace";
 
 export function runCastra(opts: {
   cerberusBlocked: boolean;
@@ -20,7 +20,7 @@ export function runCastra(opts: {
   let phronesis: PhronesisResult;
 
   if (cerberusBlocked) {
-    hypatia = { impact, probability, risk: 1.0, decision: "BLOCK", thresholdLabel: "CANON_OVERRIDE", reason: "Overgeslagen — Cerberus BLOCK actief." };
+    hypatia = { impact, probability, risk: 1.0, decision: "BLOCK", thresholdLabel: "CANON_OVERRIDE", reason: "Overgeslagen — Cerberus BLOCK actief.", dpiaLevel: 5, dpiaLabel: DPIA_LEVEL_LABELS[5] };
     steps.push({
       name: "Hypatia",
       symbol: "⚖",
