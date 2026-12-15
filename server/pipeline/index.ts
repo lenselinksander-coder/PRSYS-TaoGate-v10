@@ -13,7 +13,7 @@ import { runCoVe } from "./cove";
 import { runAudit } from "./audit";
 import { auditLog } from "../audit";
 import { evaluateImplicitPressure, routeImplicitPressure, taoGateSchema } from "./clinical";
-import { orchestrateGate } from "../fsm";
+import { runGate } from "../fsm/gateOrchestrator";
 import { cerberusEnforce, normaliseDecision, latticeMax } from "./types";
 import { evaluateVector } from "../vector_engine";
 import type { VectorEvaluation, VectorDecision } from "../vector_engine";
@@ -340,7 +340,7 @@ export async function gatewayClassify(opts: {
   const gateProfile = (org.gateProfile as GateProfile) || "GENERAL";
 
   // ── I9: Connector + Scope pre-validatie (vóór dure operaties) ────────────────
-  // Connector en scope worden hier vroeg gevalideerd zodat orchestrateGate (WASM)
+  // Connector en scope worden hier vroeg gevalideerd zodat runGate (WASM)
   // en evaluateImplicitPressure (externe LLM) nooit worden aangeroepen voor een
   // ongeldige of ingetrokken connector of een ontbrekende scope (TGA4).
   const connector = await storage.getConnector(connectorId);
@@ -366,10 +366,18 @@ export async function gatewayClassify(opts: {
   }
   // ── Einde I9 ─────────────────────────────────────────────────────────────────
 
-  const gate = await orchestrateGate(text, gateProfile);
+  const gate = await runGate({ text, profile: gateProfile }).catch((): import("../gateSystem").GateResult => ({
+    status: "BLOCK",
+    layer: "SYSTEM",
+    band: "ORCHESTRATOR_ERROR",
+    pressure: "CRITICAL",
+    escalation: "SYSTEM_ADMIN",
+    reason: "Gate orchestrator fout — geblokkeerd als fail-safe (Cerberus).",
+    signals: null,
+  }));
 
   let implicitPressureOverride: ReturnType<typeof routeImplicitPressure> = null;
-  let llmSignals: any = null;
+  let llmSignals: Awaited<ReturnType<typeof evaluateImplicitPressure>> = null;
 
   if (gateProfile === "CLINICAL" && (gate.status === "PASS" || gate.status === "PASS_WITH_TRANSPARENCY")) {
     llmSignals = await evaluateImplicitPressure(text);

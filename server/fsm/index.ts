@@ -14,7 +14,6 @@ export { orchestrateGate } from "./gateOrchestrator";
 export type {
   GateMachineContext,
   GateStateContext,
-  IdleContext,
   EvaluatingContext,
   BlockedContext,
   PassedContext,
